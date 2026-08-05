@@ -1,0 +1,434 @@
+name: CD - Deploy
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-west-2
+  ECR_REPOSITORY: cloud-platform-finops/finops-api
+  TF_WORKING_DIR: infrastructure
+  ECS_CLUSTER_STAGING: finops-staging
+  ECS_SERVICE_STAGING: finops-api-staging
+  ECS_CLUSTER_PROD: finops-production
+  ECS_SERVICE_PROD: finops-api-production
+  TASK_FAMILY_STAGING: finops-api-staging
+  TASK_FAMILY_PROD: finops-api-production
+
+jobs:
+  build:
+    name: Build & Push Image
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.meta.outputs.image-tag }}
+      registry: ${{ steps.ecr-login.outputs.registry }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.WORKLOAD_ACCOUNT_ID }}:role/PipelineDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image metadata
+        id: meta
+        run: |
+          echo "image-tag=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          echo "registry=${{ steps.ecr-login.outputs.registry }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./finops-api
+          target: production
+          push: true
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-staging:
+    name: Deploy to Staging
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      alb-url: ${{ steps.outputs.outputs.alb-url }}
+      previous-task-def: ${{ steps.save-current.outputs.previous-task-def }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.WORKLOAD_ACCOUNT_ID }}:role/PipelineDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Save current task definition for rollback
+        id: save-current
+        run: |
+          CURRENT_ARN=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER_STAGING }} \
+            --services ${{ env.ECS_SERVICE_STAGING }} \
+            --query "services[0].taskDefinition" \
+            --output text 2>/dev/null || echo "")
+          echo "previous-task-def=${CURRENT_ARN}" >> "$GITHUB_OUTPUT"
+          echo "Saved current task definition for rollback: ${CURRENT_ARN}"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.x
+
+      - name: Terraform Init (Staging)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="key=staging/terraform.tfstate"
+
+      - name: Terraform Apply (Staging)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform apply \
+            -var-file="environments/staging/terraform.tfvars" \
+            -var="container_image_tag=${{ needs.build.outputs.image-tag }}" \
+            -auto-approve
+
+      - name: Get staging outputs
+        id: outputs
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          ALB_URL=$(terraform output -raw alb_url 2>/dev/null || echo "")
+          echo "alb-url=${ALB_URL}" >> "$GITHUB_OUTPUT"
+
+  health-check-staging:
+    name: Staging Health Check
+    needs: [build, deploy-staging]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Health check /health endpoint (5 min timeout)
+        id: health
+        run: |
+          ALB_URL="${{ needs.deploy-staging.outputs.alb-url }}"
+          MAX_ATTEMPTS=10
+          ATTEMPT=0
+
+          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+            ATTEMPT=$((ATTEMPT + 1))
+            echo "Staging health check attempt ${ATTEMPT}/${MAX_ATTEMPTS}..."
+
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${ALB_URL}/health" || echo "000")
+
+            if [ "$HTTP_STATUS" = "200" ]; then
+              echo "Staging health check passed"
+              echo "healthy=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            echo "Got status ${HTTP_STATUS}, retrying in 30s..."
+            sleep 30
+          done
+
+          echo "Staging health check failed after ${MAX_ATTEMPTS} attempts"
+          echo "healthy=false" >> "$GITHUB_OUTPUT"
+          exit 1
+
+      - name: Configure AWS credentials for rollback
+        if: failure()
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.WORKLOAD_ACCOUNT_ID }}:role/PipelineDeployRole
+          aws-region: eu-west-2
+
+      - name: Rollback staging if unhealthy
+        if: failure() && needs.deploy-staging.outputs.previous-task-def != ''
+        run: |
+          echo "Rolling back staging to previous task definition..."
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER_STAGING }} \
+            --service ${{ env.ECS_SERVICE_STAGING }} \
+            --task-definition "${{ needs.deploy-staging.outputs.previous-task-def }}" \
+            --force-new-deployment
+
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER_STAGING }} \
+            --services ${{ env.ECS_SERVICE_STAGING }}
+
+          echo "Staging rollback complete"
+
+  integration-test:
+    name: Integration Tests (Staging)
+    needs: [deploy-staging, health-check-staging]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Health check against staging ALB
+        id: health-check
+        run: |
+          ALB_URL="${{ needs.deploy-staging.outputs.alb-url }}"
+          echo "Running integration tests against: ${ALB_URL}"
+
+          # Verify health endpoint
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${ALB_URL}/health")
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Health endpoint returned ${HTTP_STATUS}, expected 200"
+            exit 1
+          fi
+          echo "Health check passed"
+
+      - name: Verify API endpoints
+        run: |
+          ALB_URL="${{ needs.deploy-staging.outputs.alb-url }}"
+
+          echo "Testing GET /costs/summary..."
+          curl -sf "${ALB_URL}/costs/summary" | jq .
+
+          echo "Testing GET /resources/idle..."
+          curl -sf "${ALB_URL}/resources/idle" | jq .
+
+          echo "Testing GET /recommendations..."
+          curl -sf "${ALB_URL}/recommendations" | jq .
+
+          echo "All integration tests passed"
+
+  deploy-prod:
+    name: Deploy to Production
+    needs: [build, integration-test]
+    runs-on: ubuntu-latest
+    environment: production
+    outputs:
+      alb-url: ${{ steps.prod-outputs.outputs.alb-url }}
+      previous-task-def: ${{ steps.save-current.outputs.previous-task-def }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.WORKLOAD_ACCOUNT_ID }}:role/PipelineDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Save current task definition for rollback
+        id: save-current
+        run: |
+          CURRENT_ARN=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER_PROD }} \
+            --services ${{ env.ECS_SERVICE_PROD }} \
+            --query "services[0].taskDefinition" \
+            --output text 2>/dev/null || echo "")
+          echo "previous-task-def=${CURRENT_ARN}" >> "$GITHUB_OUTPUT"
+          echo "Saved current task definition for rollback: ${CURRENT_ARN}"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.x
+
+      - name: Terraform Init (Production)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="key=production/terraform.tfstate"
+
+      - name: Terraform Apply (Production)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform apply \
+            -var-file="environments/production/terraform.tfvars" \
+            -var="container_image_tag=${{ needs.build.outputs.image-tag }}" \
+            -auto-approve
+
+      - name: Get production ALB URL
+        id: prod-outputs
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          ALB_URL=$(terraform output -raw alb_url 2>/dev/null || echo "")
+          echo "alb-url=${ALB_URL}" >> "$GITHUB_OUTPUT"
+
+  health-check-prod:
+    name: Production Health Check
+    needs: [deploy-prod]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Health check /health endpoint (5 min timeout)
+        id: health
+        run: |
+          ALB_URL="${{ needs.deploy-prod.outputs.alb-url }}"
+          MAX_ATTEMPTS=10
+          ATTEMPT=0
+
+          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+            ATTEMPT=$((ATTEMPT + 1))
+            echo "Production health check attempt ${ATTEMPT}/${MAX_ATTEMPTS}..."
+
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${ALB_URL}/health" || echo "000")
+
+            if [ "$HTTP_STATUS" = "200" ]; then
+              echo "Production health check passed"
+              echo "healthy=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            echo "Got status ${HTTP_STATUS}, retrying in 30s..."
+            sleep 30
+          done
+
+          echo "Production health check failed after ${MAX_ATTEMPTS} attempts"
+          echo "healthy=false" >> "$GITHUB_OUTPUT"
+          exit 1
+
+      - name: Configure AWS credentials for rollback
+        if: failure()
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.WORKLOAD_ACCOUNT_ID }}:role/PipelineDeployRole
+          aws-region: eu-west-2
+
+      - name: Rollback production if unhealthy
+        if: failure() && needs.deploy-prod.outputs.previous-task-def != ''
+        run: |
+          echo "Rolling back production to previous task definition..."
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER_PROD }} \
+            --service ${{ env.ECS_SERVICE_PROD }} \
+            --task-definition "${{ needs.deploy-prod.outputs.previous-task-def }}" \
+            --force-new-deployment
+
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER_PROD }} \
+            --services ${{ env.ECS_SERVICE_PROD }}
+
+          echo "Production rollback complete"
+
+  notify:
+    name: Slack Notification
+    needs: [build, deploy-staging, health-check-staging, integration-test, deploy-prod, health-check-prod]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Calculate deployment duration
+        id: duration
+        run: |
+          # GitHub provides run start time via the API; approximate with current time
+          START_TIME="${{ github.event.head_commit.timestamp }}"
+          END_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          if [ -n "$START_TIME" ]; then
+            START_EPOCH=$(date -d "$START_TIME" +%s 2>/dev/null || echo "0")
+            END_EPOCH=$(date -d "$END_TIME" +%s 2>/dev/null || echo "0")
+
+            if [ "$START_EPOCH" -gt 0 ] && [ "$END_EPOCH" -gt 0 ]; then
+              DURATION_SECS=$((END_EPOCH - START_EPOCH))
+              DURATION_MINS=$((DURATION_SECS / 60))
+              DURATION_REMAINDER=$((DURATION_SECS % 60))
+              echo "duration=${DURATION_MINS}m ${DURATION_REMAINDER}s" >> "$GITHUB_OUTPUT"
+            else
+              echo "duration=unknown" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "duration=unknown" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Determine pipeline status
+        id: status
+        run: |
+          if [ "${{ needs.health-check-prod.result }}" = "success" ]; then
+            STATUS="success"
+            EMOJI="✅"
+            MESSAGE="Production deployment successful"
+            ENVIRONMENT="production"
+          elif [ "${{ needs.deploy-prod.result }}" = "success" ] && [ "${{ needs.health-check-prod.result }}" = "failure" ]; then
+            STATUS="failure"
+            EMOJI="🔄"
+            MESSAGE="Production deployment rolled back — health check failed"
+            ENVIRONMENT="production"
+          elif [ "${{ needs.integration-test.result }}" = "success" ] && [ "${{ needs.deploy-prod.result }}" = "skipped" ]; then
+            STATUS="partial"
+            EMOJI="⏭️"
+            MESSAGE="Staging deployed — production awaiting approval"
+            ENVIRONMENT="staging"
+          elif [ "${{ needs.health-check-staging.result }}" = "failure" ]; then
+            STATUS="failure"
+            EMOJI="🔄"
+            MESSAGE="Staging deployment rolled back — health check failed"
+            ENVIRONMENT="staging"
+          elif [ "${{ needs.deploy-staging.result }}" = "failure" ]; then
+            STATUS="failure"
+            EMOJI="❌"
+            MESSAGE="Staging deployment failed"
+            ENVIRONMENT="staging"
+          elif [ "${{ needs.integration-test.result }}" = "failure" ]; then
+            STATUS="failure"
+            EMOJI="❌"
+            MESSAGE="Integration tests failed on staging"
+            ENVIRONMENT="staging"
+          elif [ "${{ needs.deploy-prod.result }}" = "failure" ]; then
+            STATUS="failure"
+            EMOJI="❌"
+            MESSAGE="Production deployment failed"
+            ENVIRONMENT="production"
+          else
+            STATUS="failure"
+            EMOJI="❌"
+            MESSAGE="Pipeline failed"
+            ENVIRONMENT="unknown"
+          fi
+
+          echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
+          echo "emoji=${EMOJI}" >> "$GITHUB_OUTPUT"
+          echo "message=${MESSAGE}" >> "$GITHUB_OUTPUT"
+          echo "environment=${ENVIRONMENT}" >> "$GITHUB_OUTPUT"
+
+      - name: Send Slack notification
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          payload: |
+            {
+              "text": "${{ steps.status.outputs.emoji }} CD Pipeline: ${{ steps.status.outputs.message }}",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "${{ steps.status.outputs.emoji }} CD Pipeline: ${{ steps.status.outputs.message }}"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Environment:*\n${{ steps.status.outputs.environment }}" },
+                    { "type": "mrkdwn", "text": "*Status:*\n${{ steps.status.outputs.status }}" },
+                    { "type": "mrkdwn", "text": "*Commit:*\n`${{ github.sha }}`" },
+                    { "type": "mrkdwn", "text": "*Duration:*\n${{ steps.duration.outputs.duration }}" },
+                    { "type": "mrkdwn", "text": "*Actor:*\n${{ github.actor }}" },
+                    { "type": "mrkdwn", "text": "*Run:*\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View>" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

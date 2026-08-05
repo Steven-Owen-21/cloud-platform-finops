@@ -1,0 +1,31 @@
+{
+  "name": "finops-remediation-lambda",
+  "version": "1.0.0",
+  "description": "Remediation Lambda — automated ECS scaling for non-prod environments outside business hours",
+  "type": "module",
+  "main": "src/index.mjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "vitest --run",
+    "test:watch": "vitest",
+    "test:unit": "vitest --run tests/unit",
+    "test:properties": "vitest --run tests/properties",
+    "lint": "eslint src/ tests/",
+    "lint:fix": "eslint src/ tests/ --fix",
+    "format": "prettier --write src/ tests/",
+    "format:check": "prettier --check src/ tests/"
+  },
+  "dependencies": {
+    "@aws-sdk/client-ecs": "^3.600.0",
+    "@aws-sdk/client-ssm": "^3.600.0",
+    "@aws-sdk/client-sns": "^3.600.0"
+  },
+  "devDependencies": {
+    "eslint": "^9.0.0",
+    "fast-check": "^3.19.0",
+    "prettier": "^3.3.0",
+    "vitest": "^2.0.0"
+  }
+}

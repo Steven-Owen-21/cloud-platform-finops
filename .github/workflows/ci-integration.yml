@@ -1,0 +1,100 @@
+# =============================================================================
+# CI Integration Tests — LocalStack
+# Validates infrastructure provisioning and API integration locally using
+# LocalStack, ensuring Terraform and application code work together without
+# incurring AWS costs.
+#
+# Requirements: 4.10, 5.2, 5.4
+# =============================================================================
+
+name: CI — LocalStack Integration Tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'infrastructure/**'
+      - 'finops-api/**'
+      - 'lambdas/**'
+      - 'scripts/**'
+      - '.github/workflows/ci-integration.yml'
+  workflow_dispatch:
+
+env:
+  TERRAFORM_VERSION: '1.7.0'
+  NODE_VERSION: '20'
+
+jobs:
+  localstack-integration:
+    name: LocalStack Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Start LocalStack
+        uses: localstack/localstack-action@v2
+        with:
+          image-tag: 'latest'
+
+      - name: Wait for LocalStack to be ready
+        run: |
+          echo "Waiting for LocalStack to be ready..."
+          timeout 60 bash -c 'until curl -s http://localhost:4566/_localstack/health | grep -q "running"; do sleep 2; done'
+          echo "LocalStack is ready."
+
+      - name: Deploy infrastructure to LocalStack
+        run: |
+          chmod +x scripts/localstack-deploy.sh
+          ./scripts/localstack-deploy.sh
+
+      - name: Install integration test dependencies (root)
+        working-directory: tests/integration
+        run: npm install
+
+      - name: Run integration tests (root)
+        working-directory: tests/integration
+        env:
+          AWS_ENDPOINT_URL: http://localhost:4566
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: eu-west-2
+          DYNAMODB_COST_TABLE: cloud-platform-finops-local-cost-data
+          DYNAMODB_SCAN_TABLE: cloud-platform-finops-local-scan-results
+          DYNAMODB_RECOMMENDATIONS_TABLE: cloud-platform-finops-local-recommendations
+        run: npx vitest --run localstack.test.mjs
+
+      - name: Install finops-api dependencies
+        working-directory: finops-api
+        run: npm install
+
+      - name: Run integration tests (finops-api)
+        working-directory: finops-api
+        env:
+          AWS_ENDPOINT_URL: http://localhost:4566
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: eu-west-2
+          DYNAMODB_COST_TABLE: cloud-platform-finops-local-cost-data
+          DYNAMODB_SCAN_TABLE: cloud-platform-finops-local-scan-results
+          DYNAMODB_RECOMMENDATIONS_TABLE: cloud-platform-finops-local-recommendations
+        run: npx vitest --run tests/integration/localstack.test.mjs
+
+      - name: Teardown LocalStack resources
+        if: always()
+        run: |
+          chmod +x scripts/localstack-teardown.sh
+          ./scripts/localstack-teardown.sh

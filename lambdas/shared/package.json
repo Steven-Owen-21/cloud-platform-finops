@@ -1,0 +1,25 @@
+{
+  "name": "finops-shared",
+  "version": "1.0.0",
+  "description": "Shared notification formatters and Slack client for FinOps Lambda functions",
+  "type": "module",
+  "main": "src/notificationFormatter.mjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "vitest --run",
+    "test:watch": "vitest",
+    "test:properties": "vitest --run tests/properties",
+    "lint": "eslint src/ tests/",
+    "lint:fix": "eslint src/ tests/ --fix",
+    "format": "prettier --write src/ tests/",
+    "format:check": "prettier --check src/ tests/"
+  },
+  "devDependencies": {
+    "eslint": "^9.0.0",
+    "fast-check": "^3.19.0",
+    "prettier": "^3.3.0",
+    "vitest": "^2.0.0"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "finops-lambdas",
+  "version": "1.0.0",
+  "description": "Shared workspace root for FinOps Lambda functions",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "npm run test:remediation && npm run test:scanner && npm run test:reporter",
+    "test:remediation": "npm --prefix remediation test",
+    "test:scanner": "npm --prefix scanner test",
+    "test:reporter": "npm --prefix reporter test",
+    "lint": "npm --prefix remediation run lint && npm --prefix scanner run lint && npm --prefix reporter run lint"
+  }
+}

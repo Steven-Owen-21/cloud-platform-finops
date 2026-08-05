@@ -1,0 +1,257 @@
+name: CI — Pull Request
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+env:
+  NODE_VERSION: "20"
+  TF_VERSION: "1.7"
+  WORKING_DIR_API: finops-api
+  WORKING_DIR_LAMBDAS: lambdas
+  WORKING_DIR_INFRA: infrastructure
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Cache node_modules (finops-api)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WORKING_DIR_API }}/node_modules
+          key: ${{ runner.os }}-node-api-${{ hashFiles('finops-api/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-api-
+
+      - name: Cache node_modules (lambdas)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.WORKING_DIR_LAMBDAS }}/remediation/node_modules
+            ${{ env.WORKING_DIR_LAMBDAS }}/scanner/node_modules
+            ${{ env.WORKING_DIR_LAMBDAS }}/reporter/node_modules
+          key: ${{ runner.os }}-node-lambdas-${{ hashFiles('lambdas/**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-lambdas-
+
+      - name: Install dependencies (finops-api)
+        working-directory: ${{ env.WORKING_DIR_API }}
+        run: npm ci
+
+      - name: Install dependencies (lambdas)
+        working-directory: ${{ env.WORKING_DIR_LAMBDAS }}
+        run: |
+          cd remediation && npm ci && cd ..
+          cd scanner && npm ci && cd ..
+          cd reporter && npm ci && cd ..
+
+      - name: Run ESLint (finops-api)
+        working-directory: ${{ env.WORKING_DIR_API }}
+        run: npm run lint
+
+      - name: Run ESLint (lambdas)
+        working-directory: ${{ env.WORKING_DIR_LAMBDAS }}
+        run: npm run lint
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform format check
+        working-directory: ${{ env.WORKING_DIR_INFRA }}
+        run: terraform fmt -check -recursive
+
+      - name: Install actionlint
+        run: |
+          bash <(curl https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+
+      - name: Run actionlint
+        run: ./actionlint -color
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    needs: [lint]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Cache node_modules (finops-api)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WORKING_DIR_API }}/node_modules
+          key: ${{ runner.os }}-node-api-${{ hashFiles('finops-api/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-api-
+
+      - name: Cache node_modules (lambdas)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.WORKING_DIR_LAMBDAS }}/remediation/node_modules
+            ${{ env.WORKING_DIR_LAMBDAS }}/scanner/node_modules
+            ${{ env.WORKING_DIR_LAMBDAS }}/reporter/node_modules
+          key: ${{ runner.os }}-node-lambdas-${{ hashFiles('lambdas/**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-lambdas-
+
+      - name: Install dependencies (finops-api)
+        working-directory: ${{ env.WORKING_DIR_API }}
+        run: npm ci
+
+      - name: Install dependencies (lambdas)
+        working-directory: ${{ env.WORKING_DIR_LAMBDAS }}
+        run: |
+          cd remediation && npm ci && cd ..
+          cd scanner && npm ci && cd ..
+          cd reporter && npm ci && cd ..
+
+      - name: Run tests (finops-api)
+        working-directory: ${{ env.WORKING_DIR_API }}
+        run: npx vitest --run
+
+      - name: Run tests (lambdas/remediation)
+        working-directory: ${{ env.WORKING_DIR_LAMBDAS }}/remediation
+        run: npm test
+
+      - name: Run tests (lambdas/scanner)
+        working-directory: ${{ env.WORKING_DIR_LAMBDAS }}/scanner
+        run: npm test
+
+      - name: Run tests (lambdas/reporter)
+        working-directory: ${{ env.WORKING_DIR_LAMBDAS }}/reporter
+        run: npm test
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: [test]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run tfsec on infrastructure
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: ${{ env.WORKING_DIR_INFRA }}
+          soft_fail: false
+
+      - name: Run Trivy container scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: ${{ env.WORKING_DIR_API }}/Dockerfile
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          format: table
+
+      - name: Install Checkov
+        run: pip install checkov
+
+      - name: Run Checkov on infrastructure
+        run: |
+          checkov -d ${{ env.WORKING_DIR_INFRA }} \
+            --framework terraform \
+            --soft-fail-on LOW,MEDIUM \
+            --hard-fail-on HIGH,CRITICAL \
+            --compact \
+            --quiet
+
+  terraform-plan:
+    name: Terraform Plan (dev)
+    runs-on: ubuntu-latest
+    needs: [security-scan]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Terraform Init
+        working-directory: ${{ env.WORKING_DIR_INFRA }}
+        run: terraform init -input=false
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.WORKING_DIR_INFRA }}
+        run: |
+          terraform plan -var-file=environments/dev/terraform.tfvars -no-color -input=false -out=tfplan 2>&1 | tee plan_output.txt
+        continue-on-error: true
+
+      - name: Post plan output as PR comment
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const planPath = '${{ env.WORKING_DIR_INFRA }}/plan_output.txt';
+            let planOutput = '';
+            try {
+              planOutput = fs.readFileSync(planPath, 'utf8');
+            } catch (e) {
+              planOutput = 'Plan output not available.';
+            }
+
+            const maxLength = 60000;
+            const truncated = planOutput.length > maxLength
+              ? planOutput.substring(0, maxLength) + '\n\n... (truncated)'
+              : planOutput;
+
+            const body = [
+              '### Terraform Plan — dev environment',
+              '',
+              '<details>',
+              '<summary>Click to expand plan output</summary>',
+              '',
+              '```hcl',
+              truncated,
+              '```',
+              '',
+              '</details>',
+              '',
+              `**Plan exit code:** \`${{ steps.plan.outcome }}\``
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+      - name: Fail if plan failed
+        if: steps.plan.outcome == 'failure'
+        run: exit 1

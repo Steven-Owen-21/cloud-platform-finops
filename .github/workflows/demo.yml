@@ -1,0 +1,252 @@
+name: Demo - On-Demand Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_hours:
+        description: "Duration to keep demo running (hours)"
+        required: false
+        default: "2"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-west-2
+  TF_WORKING_DIR: infrastructure
+
+# Maximum workflow runtime safety net (4.5 hours)
+timeout-minutes: 270
+
+jobs:
+  deploy:
+    name: Deploy Demo (Staging)
+    runs-on: ubuntu-latest
+    environment: demo
+    outputs:
+      alb-url: ${{ steps.outputs.outputs.alb-url }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.WORKLOAD_ACCOUNT_ID }}:role/PipelineDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.x
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="key=staging/terraform.tfstate"
+
+      - name: Terraform Apply (Staging)
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform apply \
+            -var-file="environments/staging/terraform.tfvars" \
+            -auto-approve
+
+      - name: Get deployment outputs
+        id: outputs
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          ALB_URL=$(terraform output -raw alb_url 2>/dev/null || echo "")
+          echo "alb-url=${ALB_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Output demo endpoints
+        run: |
+          ALB_URL="${{ steps.outputs.outputs.alb-url }}"
+          echo "## 🚀 Demo Deployed Successfully" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Endpoints" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Endpoint | URL |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|----------|-----|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| ALB URL | http://${ALB_URL} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Health | http://${ALB_URL}/health |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Costs | http://${ALB_URL}/costs/summary |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Resources | http://${ALB_URL}/resources/idle |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Session Info" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Duration:** ${{ inputs.duration_hours }} hour(s)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Estimated cost:** <£2 for this session" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Auto-teardown:** After ${{ inputs.duration_hours }} hour(s) or manual cancellation" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "---" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Quick Test Commands" >> "$GITHUB_STEP_SUMMARY"
+          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
+          echo "curl http://${ALB_URL}/health" >> "$GITHUB_STEP_SUMMARY"
+          echo "curl http://${ALB_URL}/costs/summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "curl http://${ALB_URL}/resources/idle" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Display endpoints in log
+        run: |
+          ALB_URL="${{ steps.outputs.outputs.alb-url }}"
+          echo "==========================================="
+          echo "  DEMO DEPLOYMENT COMPLETE"
+          echo "==========================================="
+          echo ""
+          echo "  ALB URL:    http://${ALB_URL}"
+          echo "  Health:     http://${ALB_URL}/health"
+          echo "  Costs:      http://${ALB_URL}/costs/summary"
+          echo "  Resources:  http://${ALB_URL}/resources/idle"
+          echo ""
+          echo "  Duration:   ${{ inputs.duration_hours }} hour(s)"
+          echo "  Estimated cost: <£2 for this session"
+          echo "==========================================="
+
+  monitor:
+    name: Monitor Demo Session
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for demo duration
+        id: wait
+        run: |
+          DURATION_HOURS=${{ inputs.duration_hours }}
+          DURATION_SECONDS=$((DURATION_HOURS * 3600))
+          SAFETY_ALERT_SECONDS=$((4 * 3600))
+
+          echo "Demo will run for ${DURATION_HOURS} hour(s) (${DURATION_SECONDS} seconds)"
+          echo "Safety alert threshold: 4 hours (${SAFETY_ALERT_SECONDS} seconds)"
+
+          ELAPSED=0
+          INTERVAL=60
+          SAFETY_ALERT_SENT="false"
+
+          while [ $ELAPSED -lt $DURATION_SECONDS ]; do
+            sleep $INTERVAL
+            ELAPSED=$((ELAPSED + INTERVAL))
+            ELAPSED_MINS=$((ELAPSED / 60))
+            TOTAL_MINS=$((DURATION_SECONDS / 60))
+            echo "Elapsed: ${ELAPSED_MINS}/${TOTAL_MINS} minutes"
+
+            # Send safety alert at 4-hour mark
+            if [ $ELAPSED -ge $SAFETY_ALERT_SECONDS ] && [ "$SAFETY_ALERT_SENT" = "false" ]; then
+              echo "safety-alert=true" >> "$GITHUB_OUTPUT"
+              SAFETY_ALERT_SENT="true"
+              echo "⚠️ 4-hour safety threshold reached!"
+            fi
+          done
+
+          echo "Demo duration complete. Proceeding to teardown."
+
+      - name: Send 4-hour safety alert
+        if: steps.wait.outputs.safety-alert == 'true'
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          payload: |
+            {
+              "text": "⚠️ Demo Safety Alert: Demo has been running for 4+ hours",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "⚠️ Demo Safety Alert"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Alert:*\nDemo deployment has been running for 4+ hours" },
+                    { "type": "mrkdwn", "text": "*Action:*\nTeardown will proceed automatically" },
+                    { "type": "mrkdwn", "text": "*Run:*\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View>" },
+                    { "type": "mrkdwn", "text": "*Triggered by:*\n${{ github.actor }}" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  teardown:
+    name: Teardown Demo
+    needs: [deploy, monitor]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.WORKLOAD_ACCOUNT_ID }}:role/PipelineDeployRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.x
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="key=staging/terraform.tfstate"
+
+      - name: Terraform Destroy
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform destroy \
+            -var-file="environments/staging/terraform.tfvars" \
+            -auto-approve
+
+      - name: Teardown summary
+        run: |
+          echo "## 🧹 Demo Teardown Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "All demo infrastructure has been destroyed." >> "$GITHUB_STEP_SUMMARY"
+          echo "Estimated session cost: <£2" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "---" >> "$GITHUB_STEP_SUMMARY"
+          echo "Triggered by: ${{ github.actor }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify teardown complete
+        if: always()
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          payload: |
+            {
+              "text": "🧹 Demo teardown complete — all resources destroyed",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "🧹 Demo Teardown Complete"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Status:*\nAll resources destroyed" },
+                    { "type": "mrkdwn", "text": "*Estimated cost:*\n<£2 for this session" },
+                    { "type": "mrkdwn", "text": "*Triggered by:*\n${{ github.actor }}" },
+                    { "type": "mrkdwn", "text": "*Run:*\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View>" }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK

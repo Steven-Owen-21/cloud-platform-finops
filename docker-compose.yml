@@ -1,0 +1,109 @@
+# Cloud Platform FinOps — Complete Local Development Stack
+# Usage:
+#   docker compose up -d
+#   ./scripts/seed-data.sh           # Populate DynamoDB with sample data
+#
+# Services:
+#   finops-api      — Node.js FinOps Dashboard API (http://localhost:3000)
+#   dynamodb-local  — Amazon DynamoDB Local (http://localhost:8000)
+#   localstack      — AWS service emulation (http://localhost:4566)
+#   grafana         — Metrics dashboard (http://localhost:3001)
+#
+# Prerequisites:
+#   - Docker and Docker Compose v2
+#   - Copy .env.example to .env and adjust as needed
+#
+# Note: A separate docker-compose.monitoring.yml exists in finops-api/ for
+#       extended Prometheus/Grafana monitoring. This root file is the complete
+#       local development stack.
+
+services:
+  finops-api:
+    build:
+      context: ./finops-api
+      target: build
+    command: node --watch src/index.mjs
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./finops-api/src:/app/src
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: development
+      PORT: "3000"
+      AWS_REGION: eu-west-2
+      DYNAMODB_ENDPOINT: http://dynamodb-local:8000
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_ACCESS_KEY_ID: fakeAccessKey
+      AWS_SECRET_ACCESS_KEY: fakeSecretKey
+      DYNAMODB_TABLE_COST_DATA: cloud-platform-finops-dev-cost-data
+      DYNAMODB_TABLE_SCAN_RESULTS: cloud-platform-finops-dev-scan-results
+      DYNAMODB_TABLE_RECOMMENDATIONS: cloud-platform-finops-dev-recommendations
+    depends_on:
+      dynamodb-local:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    ports:
+      - "8000:8000"
+    command: -jar DynamoDBLocal.jar -sharedDb -inMemory
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/shell/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  localstack:
+    image: localstack/localstack:latest
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: dynamodb,s3,sns,sqs,lambda,iam,secretsmanager,cloudwatch
+      DEBUG: "0"
+      AWS_DEFAULT_REGION: eu-west-2
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - ./localstack/init-scripts:/etc/localstack/init/ready.d
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./finops-api/grafana/provisioning:/etc/grafana/provisioning
+      - ./finops-api/grafana/dashboards:/var/lib/grafana/dashboards
+    depends_on:
+      finops-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped

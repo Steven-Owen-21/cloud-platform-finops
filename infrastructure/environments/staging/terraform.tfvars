@@ -1,0 +1,6 @@
+environment         = "staging"
+project             = "cloud-platform-finops"
+owner               = "platform-team"
+cost_centre         = "CC-STG-001"
+aws_region          = "eu-west-2"
+workload_account_id = "REPLACE_WITH_WORKLOAD_ACCOUNT_ID"

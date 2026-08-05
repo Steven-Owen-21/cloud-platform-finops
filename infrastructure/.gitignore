@@ -1,0 +1,24 @@
+# Terraform provider binaries and local state
+**/.terraform/
+
+# Local override files
+*.tfvars.local
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# CLI configuration files
+.terraformrc
+terraform.rc
+
+# Crash log files
+crash.log
+crash.*.log
+
+# LocalStack integration test working directory
+.localstack/
+
+# Terraform state files (local backend for LocalStack)
+*.tfstate
+*.tfstate.backup

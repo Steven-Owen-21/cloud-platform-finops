@@ -1,0 +1,20 @@
+# Grafana datasource provisioning
+# In production, this would point to a real Prometheus instance scraping ECS metrics.
+# For local development, we use the built-in TestData datasource to simulate metrics.
+
+apiVersion: 1
+
+datasources:
+  - name: TestData
+    type: testdata
+    access: proxy
+    isDefault: true
+    editable: false
+
+  # Placeholder for production Prometheus — uncomment when running with a real metrics source
+  # - name: Prometheus
+  #   type: prometheus
+  #   access: proxy
+  #   url: http://prometheus:9090
+  #   isDefault: true
+  #   editable: false

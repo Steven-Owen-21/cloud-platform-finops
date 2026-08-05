@@ -1,0 +1,59 @@
+# Docker Compose for FinOps API local development
+# Usage:
+#   docker compose up -d
+#   ./scripts/seed-dynamodb.sh    # Run after services are healthy to populate sample data
+#
+# Services:
+#   finops-api      — Node.js API with hot-reload (http://localhost:3000)
+#   dynamodb-local  — Amazon DynamoDB Local (http://localhost:8000)
+#   localstack      — AWS service emulation (http://localhost:4566)
+
+services:
+  finops-api:
+    build:
+      context: .
+      target: build
+    command: node --watch src/index.mjs
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./src:/app/src
+    environment:
+      NODE_ENV: development
+      PORT: "3000"
+      DYNAMODB_ENDPOINT: http://dynamodb-local:8000
+      DYNAMODB_TABLE_COST_DATA: finops-cost-data
+      DYNAMODB_TABLE_SCAN_RESULTS: finops-scan-results
+      DYNAMODB_TABLE_RECOMMENDATIONS: finops-recommendations
+      AWS_REGION: eu-west-2
+      AWS_ACCESS_KEY_ID: fakeAccessKey
+      AWS_SECRET_ACCESS_KEY: fakeSecretKey
+    depends_on:
+      dynamodb-local:
+        condition: service_healthy
+    restart: unless-stopped
+
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    ports:
+      - "8000:8000"
+    command: -jar DynamoDBLocal.jar -sharedDb -inMemory
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/shell/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  localstack:
+    image: localstack/localstack:latest
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: s3,sqs,sns,lambda,iam,secretsmanager,cloudwatch
+      DEBUG: "0"
+      AWS_DEFAULT_REGION: eu-west-2
+    volumes:
+      - ./localstack-init:/etc/localstack/init/ready.d
+    restart: unless-stopped
